@@ -263,8 +263,34 @@ func cudaOptions(device int) *ort.CUDAProviderOptions {
 		"arena_extend_strategy":     "kSameAsRequested",
 		"cudnn_conv_algo_search":    "HEURISTIC",
 		"do_copy_in_default_stream": "1",
+		// cuDNN otherwise reserves the largest workspace any convolution
+		// could use, for a few percent of speed on the decoder -- a run
+		// that takes milliseconds either way.
+		"cudnn_conv_use_max_workspace": "0",
 	}); err != nil {
 		slog.Debug("the CUDA provider did not accept a setting", "error", err)
+	}
+	return options
+}
+
+// Shrinking returns run options that hand the card back whatever a run no
+// longer needs, or nil when the runtime will not do it.
+//
+// The arena keeps every buffer it has ever allocated, sized for the longest
+// line said so far. Measured on OmniVoice, that grew by close to a gigabyte
+// over a few dozen lines of mixed lengths and never came down, on a card that
+// OBS's encoder and VTube Studio are sharing. Asked once at the end of each
+// line, the arena lets go of it again; what remains is the model itself.
+func Shrinking() *ort.RunOptions {
+	options, err := ort.NewRunOptions()
+	if err != nil {
+		return nil
+	}
+	if err := options.AddRunConfigEntry(
+		"memory.enable_memory_arena_shrinkage", "gpu:0"); err != nil {
+		slog.Debug("the ONNX runtime cannot shrink its arena", "error", err)
+		_ = options.Destroy()
+		return nil
 	}
 	return options
 }

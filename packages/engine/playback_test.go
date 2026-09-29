@@ -360,3 +360,42 @@ func TestStoppingMusicIsNotMistakenForStoppingTheStream(t *testing.T) {
 		}
 	}
 }
+
+// A song that has been replaced finishes a moment after the new one starts.
+// Its finishing used to mark the new song as not playing, so picking the next
+// song never stopped it: every pick left another decoder and another open
+// device running on the streaming machine.
+func TestAReplacedSongFinishingLeavesTheNewOneAlone(t *testing.T) {
+	engine := &Engine{}
+	old := &songRun{playback: &engine.playing, cancel: func() {}}
+	current := &songRun{playback: &engine.playing, cancel: func() {}}
+
+	engine.playing.song = music.Song{Title: "Sewindu"}
+	engine.playing.live, engine.playing.run = true, current
+
+	engine.finishSong(old)
+
+	if _, live := engine.NowPlaying(); !live {
+		t.Fatal("the old song finishing marked the new one as not playing")
+	}
+	if engine.playing.run != current {
+		t.Error("the old song finishing took the new one's place")
+	}
+}
+
+// Stopping a song stops its own run, which is what ends the yt-dlp and ffmpeg
+// behind it even before there is a stream to close.
+func TestStoppingASongCancelsItsRun(t *testing.T) {
+	engine := playingSomething()
+	engine.locale = i18n.Load("id")
+	engine.bus = feedback.NewWith(config.Default(), engine.locale, silentSpeaker{}, silentVoice)
+	cancelled := false
+	run := &songRun{playback: &engine.playing, cancel: func() { cancelled = true }}
+	engine.playing.run = run
+
+	engine.stopSong(false)
+
+	if !cancelled || !run.Stopped() {
+		t.Error("stopping the song left its run going")
+	}
+}

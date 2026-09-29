@@ -312,6 +312,15 @@ type Engine struct {
 	lm      *ort.DynamicAdvancedSession
 	decoder *ort.DynamicAdvancedSession
 
+	// shrink is passed to the last run of each line, so the card's memory
+	// goes back down to the model between lines. Nil on the processor, and
+	// wherever the runtime cannot do it. See onnx.Shrinking.
+	shrink *ort.RunOptions
+
+	// decoderShrink is shrink when the decoder is on the card too, and nil
+	// when it fell back to the processor, which has no card arena to shrink.
+	decoderShrink *ort.RunOptions
+
 	tokenizer *Tokenizer
 	tags      map[string]int32
 
@@ -384,6 +393,9 @@ func Open() (*Engine, error) {
 	}
 	defer options.Destroy()
 	engine.accelerated = accelerated
+	if accelerated {
+		engine.shrink = onnx.Shrinking()
+	}
 
 	if engine.lm, err = load(options, "omnivoice_lm.onnx",
 		[]string{"input_ids", "audio_mask", "attention_mask"},
@@ -400,6 +412,7 @@ func Open() (*Engine, error) {
 	// seconds of speech and 1.5 s for ten, against 10-30 ms on the card.
 	if accelerated && onnx.CuDNNInstalled() {
 		if engine.decoder, err = openCardDecoder(); err == nil {
+			engine.decoderShrink = engine.shrink
 			return engine, nil
 		}
 		// A card that took the language model and then refused the decoder
@@ -489,6 +502,10 @@ func (e *Engine) Close() {
 		}
 	}
 	e.lm, e.decoder = nil, nil
+	if e.shrink != nil {
+		_ = e.shrink.Destroy()
+		e.shrink, e.decoderShrink = nil, nil
+	}
 	e.voices = nil
 }
 
@@ -742,10 +759,10 @@ func (e *Engine) decodeTokens(ctx context.Context, built *prompt,
 			copy(unconditioned.ids[row*frames:], tokens[row])
 		}
 
-		if err := e.forward(conditioned); err != nil {
+		if err := e.forward(conditioned, false); err != nil {
 			return nil, err
 		}
-		if err := e.forward(unconditioned); err != nil {
+		if err := e.forward(unconditioned, step == steps-1); err != nil {
 			return nil, err
 		}
 
@@ -1108,10 +1125,17 @@ func (p *pass) at(row, column int, into []float32) {
 }
 
 // forward runs the language model once, over the ids currently in the pass.
-func (e *Engine) forward(built *pass) error {
-	err := e.lm.Run(
-		[]ort.Value{built.idTensor, built.maskTensor, built.attnTensor},
-		[]ort.Value{built.logits})
+// last says it is the final run for this line, which is when the card's
+// memory is handed back.
+func (e *Engine) forward(built *pass, last bool) error {
+	var err error
+	inputs := []ort.Value{built.idTensor, built.maskTensor, built.attnTensor}
+	outputs := []ort.Value{built.logits}
+	if last && e.shrink != nil {
+		err = e.lm.RunWithOptions(inputs, outputs, e.shrink)
+	} else {
+		err = e.lm.Run(inputs, outputs)
+	}
 	if err != nil {
 		return failure("OmniVoice could not read the text: %v", err)
 	}
@@ -1165,7 +1189,7 @@ func (e *Engine) synthesize(codes [][]int32, frames int) ([]float32, error) {
 	defer tensor.Destroy()
 
 	outputs := []ort.Value{nil}
-	if err := e.decoder.Run([]ort.Value{tensor}, outputs); err != nil {
+	if err := e.decoder.RunWithOptions([]ort.Value{tensor}, outputs, e.decoderShrink); err != nil {
 		return nil, failure("OmniVoice could not make the sound: %v", err)
 	}
 	defer func() {

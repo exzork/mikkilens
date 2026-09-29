@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/exzork/mikkilens/packages/core/children"
 	"github.com/exzork/mikkilens/packages/core/config"
 	"github.com/exzork/mikkilens/packages/core/paths"
 )
@@ -214,7 +215,7 @@ func (w *whisperCPP) Transcribe(ctx context.Context, audio []float32, language s
 	var stdout bytes.Buffer
 	command.Stdout = &stdout
 
-	if err := command.Run(); err != nil {
+	if err := children.Run(command); err != nil {
 		return Transcript{}, &Error{
 			Reason: "speech recognition failed: " + summarize(stderr.String(), err.Error()),
 		}

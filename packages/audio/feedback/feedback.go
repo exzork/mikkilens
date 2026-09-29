@@ -143,6 +143,13 @@ type Bus struct {
 	// this one is no longer wanted.
 	calledOff map[string]int
 
+	// cleared counts how many times each priority has been cleared, for the
+	// same reason: an utterance being spoken when its tier is cleared is cut
+	// off, and the worker must not then put it back on the queue the clearing
+	// just emptied. Pausing chat did exactly that -- the line being read was
+	// requeued a moment after the clear, and read out during the pause.
+	cleared map[Priority]int
+
 	// onSpeaking is told when the speakers start and stop carrying speech, so
 	// the wake word can be switched off while MikkiLens is talking: her name is
 	// the trigger, and it comes back through the microphone like anyone else
@@ -571,23 +578,45 @@ func (b *Bus) currentDevice() *devices.Device {
 // confirmation prompt that is still waiting for an answer.
 func (b *Bus) Clear(priority Priority) int {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	before := len(b.queue)
+	var dropped []Utterance
 	kept := b.queue[:0]
 	for _, entry := range b.queue {
 		if entry.priority != int(priority) {
 			kept = append(kept, entry)
+		} else {
+			dropped = append(dropped, entry.what)
 		}
 	}
 	b.queue = kept
 	heap.Init(&b.queue)
 
+	if b.cleared == nil {
+		b.cleared = map[Priority]int{}
+	}
+	b.cleared[priority]++
+
 	if len(b.queue) == 0 && b.current == nil {
 		b.markIdleLocked()
 	}
 	b.cond.Broadcast()
-	return before - len(b.queue)
+	b.mu.Unlock()
+
+	b.notifyDropped(dropped)
+	return len(dropped)
+}
+
+// notifyDropped tells whoever was waiting on each utterance that it will not
+// be heard.
+//
+// The chat reader waits on every line it queues. A line dropped from the queue
+// without a word used to leave it waiting for good, still "reading" chat and
+// saying nothing, until she signed in again.
+func (b *Bus) notifyDropped(dropped []Utterance) {
+	for _, utterance := range dropped {
+		if utterance.OnSpoken != nil {
+			b.notify(utterance, false)
+		}
+	}
 }
 
 // ClearGroup drops everything pending in one group and cuts off the member
@@ -606,11 +635,13 @@ func (b *Bus) ClearGroup(group string) int {
 	}
 
 	b.mu.Lock()
-	before := len(b.queue)
+	var dropped []Utterance
 	kept := b.queue[:0]
 	for _, entry := range b.queue {
 		if entry.what.Group != group {
 			kept = append(kept, entry)
+		} else {
+			dropped = append(dropped, entry.what)
 		}
 	}
 	b.queue = kept
@@ -626,13 +657,13 @@ func (b *Bus) ClearGroup(group string) int {
 		b.markIdleLocked()
 	}
 	b.cond.Broadcast()
-	dropped := before - len(b.queue)
 	b.mu.Unlock()
 
 	if interrupt {
 		b.player.Stop()
 	}
-	return dropped
+	b.notifyDropped(dropped)
+	return len(dropped)
 }
 
 // PendingGroup reports whether anything from one group is still queued or
@@ -691,14 +722,25 @@ func (b *Bus) SpeakingText() string {
 // ClearAll drops everything pending.
 func (b *Bus) ClearAll() int {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	dropped := len(b.queue)
+	dropped := make([]Utterance, 0, len(b.queue))
+	for _, entry := range b.queue {
+		dropped = append(dropped, entry.what)
+	}
 	b.queue = nil
+	if b.cleared == nil {
+		b.cleared = map[Priority]int{}
+	}
+	for _, priority := range []Priority{Error, Confirm, Result, Donation, Chat} {
+		b.cleared[priority]++
+	}
 	if b.current == nil {
 		b.markIdleLocked()
 	}
 	b.cond.Broadcast()
-	return dropped
+	b.mu.Unlock()
+
+	b.notifyDropped(dropped)
+	return len(dropped)
 }
 
 // InterruptCurrent cuts off whatever is being said right now.
@@ -918,13 +960,15 @@ func (b *Bus) run() {
 		// Taken under the same lock that a clearing would need, so a group
 		// cleared from here on is one this utterance can see.
 		wanted := b.calledOff[utterance.Group]
+		clearings := b.cleared[utterance.Priority]
 		b.mu.Unlock()
 
-		completed := b.speak(utterance, wanted)
+		completed := b.speak(utterance, wanted, clearings)
 
 		b.mu.Lock()
 		b.current = nil
-		if !completed && utterance.RequeueIfInterrupted && b.running {
+		if !completed && utterance.RequeueIfInterrupted && b.running &&
+			b.cleared[utterance.Priority] == clearings {
 			// Back at its original position, so an interrupted message is read
 			// again rather than dropped or shuffled behind newer ones.
 			heap.Push(&b.queue, entry)
@@ -973,7 +1017,7 @@ func optionsFor(utterance Utterance, settings config.Config, locale *i18n.Locale
 	}
 }
 
-func (b *Bus) speak(utterance Utterance, wanted int) bool {
+func (b *Bus) speak(utterance Utterance, wanted, clearings int) bool {
 	settings, locale := b.Config(), b.Locale()
 
 	volume := settings.Speech.Volume
@@ -1005,6 +1049,11 @@ func (b *Bus) speak(utterance Utterance, wanted int) bool {
 	// rest of the list went with it. Reported as not completed, and group
 	// members never requeue, so this is where it ends.
 	if b.wasCalledOff(utterance.Group, wanted) {
+		return false
+	}
+	// The same for a whole tier: chat paused, or skipped to now, while this
+	// line was still being rendered.
+	if b.wasCleared(utterance.Priority, clearings) {
 		return false
 	}
 
@@ -1132,6 +1181,14 @@ func (b *Bus) wasCalledOff(group string, wanted int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.calledOff[group] != wanted
+}
+
+// wasCleared reports whether the utterance's priority has been cleared since it
+// left the queue.
+func (b *Bus) wasCleared(priority Priority, clearings int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cleared[priority] != clearings
 }
 
 func (b *Bus) record(utterance Utterance, completed bool) {

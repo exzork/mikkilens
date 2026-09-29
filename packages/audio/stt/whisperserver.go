@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/exzork/mikkilens/packages/core/children"
 	"github.com/exzork/mikkilens/packages/core/config"
 )
 
@@ -40,6 +41,11 @@ type whisperServer struct {
 	gpu       bool
 	note      string
 	language  string
+
+	// loading is held for the whole of Load, so two callers asking at once
+	// get one server between them. Checking and starting under separate locks
+	// let both start one, and only one was ever closed.
+	loading sync.Mutex
 
 	mu      sync.Mutex
 	command *exec.Cmd
@@ -106,6 +112,9 @@ func (w *whisperServer) Name() string {
 // This is slow the first time -- seconds, for a large model -- which is why
 // the engine does it in the background while everything else comes up.
 func (w *whisperServer) Load(ctx context.Context) error {
+	w.loading.Lock()
+	defer w.loading.Unlock()
+
 	w.mu.Lock()
 	if w.command != nil {
 		w.mu.Unlock()
@@ -146,7 +155,7 @@ func (w *whisperServer) Load(ctx context.Context) error {
 	command.Stdout = io.Discard
 	command.Stderr = io.Discard
 
-	if err := command.Start(); err != nil {
+	if err := children.Start(command); err != nil {
 		return &Error{Reason: "could not start speech recognition: " + err.Error()}
 	}
 
@@ -234,7 +243,10 @@ func (w *whisperServer) Close() error {
 	w.mu.Unlock()
 
 	if command != nil && command.Process != nil {
-		return command.Process.Kill()
+		err := command.Process.Kill()
+		// Reaped, so nothing of it is left behind in the process table.
+		_ = command.Wait()
+		return err
 	}
 	return nil
 }

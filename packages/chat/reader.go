@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/exzork/mikkilens/packages/audio/speakable"
@@ -349,6 +350,7 @@ const catchUpEvery = 30 * time.Second
 // however far behind the reading is.
 func (r *Reader) catchUp() {
 	r.mu.Lock()
+	r.keepCursorHeldLocked()
 	limit, locale, cursor := r.settings.MaxBacklog, r.locale, r.cursor
 	r.mu.Unlock()
 	if limit <= 0 {
@@ -522,29 +524,68 @@ func (r *Reader) Render(message Message) string {
 
 // -- worker -------------------------------------------------------------------
 
+// taken is a message the reader has moved past, and where it came from, so it
+// can be given back if it is never heard.
+type taken struct {
+	message Message
+	at      int
+	jumped  bool
+}
+
 // next takes the message to read, preferring super chats when configured.
-func (r *Reader) next() (Message, bool) {
+func (r *Reader) next() (taken, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	message, offset, jumped, ok := r.upcomingLocked()
 	if !ok {
-		return Message{}, false
+		return taken{}, false
 	}
+	at := r.cursor + offset
 	if jumped {
 		// Pull it out of the queue without disturbing the rest, so the
 		// ordinary messages behind it keep their place.
-		r.ingest.Remove(r.cursor + offset)
-		return message, true
+		r.ingest.Remove(at)
+		return taken{message, at, true}, true
 	}
 	r.cursor++
-	return message, true
+	return taken{message, at, false}, true
 }
+
+// giveBack puts a message the reading was paused in the middle of back in
+// front of the cursor, so resuming starts with it.
+//
+// Before this, the cursor had already moved past it when the pause cut it off,
+// so the one message she paused on was never read -- resuming carried on from
+// the one after.
+func (r *Reader) giveBack(message taken) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	switch {
+	case message.jumped:
+		r.ingest.Insert(r.cursor, message.message)
+	case r.cursor == message.at+1:
+		r.cursor = message.at
+	default:
+		// The cursor has moved on since -- skipped to now -- and this message
+		// went with everything else.
+		return
+	}
+	// Otherwise collapsing duplicates would take it for a repeat of itself.
+	r.lastSpoken = ""
+}
+
+// pauseSettle is how long a message cut off by a pause is given to report
+// back. It is normally a few milliseconds; a line still being rendered when the
+// pause came reports once the voice has finished with it.
+const pauseSettle = 5 * time.Second
 
 // upcomingLocked finds the message next would take, without taking it: where
 // it sits past the cursor, and whether it was chosen out of order because it
 // is a super chat.
 func (r *Reader) upcomingLocked() (message Message, offset int, jumped, ok bool) {
+	r.keepCursorHeldLocked()
 	pending, total := r.ingest.From(r.cursor)
 	if r.cursor >= total || len(pending) == 0 {
 		return Message{}, 0, false, false
@@ -557,6 +598,14 @@ func (r *Reader) upcomingLocked() (message Message, offset int, jumped, ok bool)
 		}
 	}
 	return pending[0], 0, false, true
+}
+
+// keepCursorHeldLocked moves the cursor up to the oldest message the buffer
+// still holds. Only a reader left paused through two thousand messages ever
+// falls that far behind, and the indexes it would work from past that point
+// belong to messages that are gone.
+func (r *Reader) keepCursorHeldLocked() {
+	r.cursor = max(r.cursor, r.ingest.Oldest())
 }
 
 // prepareNext tells the bus which message will most likely be read after the
@@ -610,7 +659,7 @@ func (r *Reader) run(stop <-chan struct{}, done chan struct{}) {
 		r.hurry()
 		r.catchUp()
 
-		message, ok := r.next()
+		took, ok := r.next()
 		if !ok {
 			select {
 			case <-stop:
@@ -620,17 +669,20 @@ func (r *Reader) run(stop <-chan struct{}, done chan struct{}) {
 			}
 			continue
 		}
+		message := took.message
 		if !r.shouldRead(message) {
 			continue
 		}
 
 		spoken := make(chan struct{})
 		var once sync.Once
+		var heard atomic.Bool
 		r.bus.SayChat(r.Render(message), message.IsPaid(), func(completed bool) {
 			// Recorded only once it has actually been heard. An interrupted
 			// message is re-read rather than lost, so marking it read when it
 			// was merely queued would drop it if MikkiLens closed in between.
 			if completed {
+				heard.Store(true)
 				r.ingest.ReadCursorFor().Record(message)
 			}
 			once.Do(func() { close(spoken) })
@@ -646,6 +698,20 @@ func (r *Reader) run(stop <-chan struct{}, done chan struct{}) {
 		// rendered meanwhile, if it has arrived by then.
 		if r.waitSpoken(spoken, stop) {
 			return
+		}
+		if !r.Playing() && !heard.Load() {
+			// Paused while this one was being read. Wait for the bus to say
+			// how it ended, and give it back if it was cut off.
+			select {
+			case <-spoken:
+			case <-stop:
+				return
+			case <-time.After(pauseSettle):
+			}
+			if !heard.Load() {
+				r.giveBack(took)
+			}
+			continue
 		}
 		time.Sleep(minGap)
 	}

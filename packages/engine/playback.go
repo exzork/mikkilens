@@ -51,6 +51,15 @@ type playback struct {
 	song   music.Song
 	live   bool
 
+	// run is the song these fields belong to. A song that is replaced keeps
+	// running for a moment -- its render has to notice the end, its decoder
+	// has to be reaped -- and when it finishes it must not tidy away the song
+	// that replaced it. Without this, the old one's finishing marked the new
+	// one as not playing, so the next song never stopped it: every song she
+	// picked left another decoder and another open device behind, until the
+	// machine that is encoding her stream was running a stack of them.
+	run *songRun
+
 	stopped atomic.Bool
 	paused  atomic.Bool
 
@@ -67,7 +76,24 @@ type playback struct {
 }
 
 func (p *playback) Stopped() bool { return p.stopped.Load() }
-func (p *playback) Paused() bool  { return p.paused.Load() }
+
+// songRun is one song from the moment it is picked to the moment it ends.
+//
+// It is what the device is steered by, rather than the playback itself: the
+// stopped flag is its own, so starting the next song cannot un-stop this one,
+// and cancelling it ends the yt-dlp resolving it and the ffmpeg decoding it
+// even when stopping lands before there is a stream to close.
+type songRun struct {
+	playback *playback
+	cancel   context.CancelFunc
+	stopped  atomic.Bool
+}
+
+func (r *songRun) Stopped() bool { return r.stopped.Load() || r.playback.Stopped() }
+func (r *songRun) Paused() bool  { return r.playback.Paused() }
+func (r *songRun) Gain() float32 { return r.playback.Gain() }
+func (r *songRun) stop()         { r.stopped.Store(true); r.cancel() }
+func (p *playback) Paused() bool { return p.paused.Load() }
 
 // Gain is read once per block, so a duck takes effect in milliseconds rather
 // than at the end of whatever was already buffered.
@@ -143,27 +169,29 @@ func (e *Engine) startSongSaying(song music.Song, key string) {
 	e.playing.ducked.Store(false)
 	e.applyMusicVolume(settings)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &songRun{playback: &e.playing, cancel: cancel}
+
 	e.playing.mu.Lock()
 	e.playing.song, e.playing.live = song, true
+	e.playing.stream, e.playing.run = nil, run
 	e.playing.mu.Unlock()
 
 	e.store.Update(state.Changes{"now_playing": song.Title + " — " + song.Artist})
 	e.bus.SayKey(key, feedback.Result,
 		i18n.Args{"title": song.Title, "artist": song.Artist})
 
-	go e.playSong(song)
+	go e.playSong(ctx, run, song)
 }
 
-func (e *Engine) playSong(song music.Song) {
+func (e *Engine) playSong(ctx context.Context, run *songRun, song music.Song) {
 	defer func() {
 		if problem := recover(); problem != nil {
 			slog.Error("playback panicked", "song", song.Title, "panic", problem)
 		}
-		e.finishSong()
+		e.finishSong(run)
 	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer run.cancel()
 
 	tools, ok := e.playerTools(ctx)
 	if !ok {
@@ -176,24 +204,30 @@ func (e *Engine) playSong(song music.Song) {
 		e.bus.SayKey("music.play_failed", feedback.Error, i18n.Args{"title": song.Title})
 		return
 	}
-	// Stopped while it was being resolved, which is three seconds she may well
-	// have changed her mind in.
-	if e.playing.stopped.Load() {
+	// Stopped or replaced while it was being resolved, which is three seconds
+	// she may well have changed her mind in.
+	if run.Stopped() || ctx.Err() != nil {
 		return
 	}
 
 	stream := player.Open(ctx, tools, url)
-	e.playing.mu.Lock()
-	e.playing.stream = stream
-	e.playing.mu.Unlock()
 	defer stream.Close()
+	e.playing.mu.Lock()
+	current := e.playing.run == run
+	if current {
+		e.playing.stream = stream
+	}
+	e.playing.mu.Unlock()
+	if !current {
+		return
+	}
 
 	// The device is asked for its own rate, and ffmpeg is told to produce
 	// exactly that -- so nothing here resamples, and the music arrives the
 	// shape the sound card wanted.
 	device := e.musicDevice()
-	if err := devices.Stream(device, stream, 48000, 2, &e.playing); err != nil {
-		if e.playing.stopped.Load() {
+	if err := devices.Stream(device, stream, 48000, 2, run); err != nil {
+		if run.Stopped() {
 			return // stopping is a decision, not a fault
 		}
 		slog.Warn("playback failed", "song", song.Title, "error", err)
@@ -201,10 +235,15 @@ func (e *Engine) playSong(song music.Song) {
 	}
 }
 
-// finishSong puts the state back, however the song ended.
-func (e *Engine) finishSong() {
+// finishSong puts the state back, however the song ended -- unless another
+// song has taken its place, in which case the state is that song's.
+func (e *Engine) finishSong(run *songRun) {
 	e.playing.mu.Lock()
-	e.playing.stream, e.playing.live = nil, false
+	if e.playing.run != run {
+		e.playing.mu.Unlock()
+		return
+	}
+	e.playing.stream, e.playing.live, e.playing.run = nil, false, nil
 	e.playing.mu.Unlock()
 
 	e.playing.paused.Store(false)
@@ -241,9 +280,14 @@ func (e *Engine) StopMusic() { e.stopSong(true) }
 
 func (e *Engine) stopSong(announce bool) {
 	e.playing.mu.Lock()
-	stream, live := e.playing.stream, e.playing.live
+	stream, live, run := e.playing.stream, e.playing.live, e.playing.run
 	e.playing.mu.Unlock()
 
+	if run != nil {
+		// Whether or not it has got as far as a stream: a song still being
+		// resolved has a yt-dlp running, and it is stopped here too.
+		run.stop()
+	}
 	if !live {
 		if announce {
 			e.bus.SayKey("music.nothing_playing", feedback.Result)

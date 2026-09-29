@@ -59,6 +59,11 @@ type Backend interface {
 // Transcriber wraps a backend, loading it lazily so startup is not blocked on
 // a model download.
 type Transcriber struct {
+	// loading makes Load one at a time. The engine loads at startup while
+	// the first thing she says can ask for it too, and two loads at once
+	// started two recognition servers, one of which nothing ever closed.
+	loading sync.Mutex
+
 	mu       sync.RWMutex
 	settings config.STT
 	language string
@@ -105,6 +110,9 @@ func (t *Transcriber) Describe() string {
 
 // Load prepares recognition. It is safe to call more than once.
 func (t *Transcriber) Load(ctx context.Context) error {
+	t.loading.Lock()
+	defer t.loading.Unlock()
+
 	t.mu.Lock()
 	if t.loaded {
 		t.mu.Unlock()

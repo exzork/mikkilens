@@ -27,6 +27,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/exzork/mikkilens/packages/core/children"
 )
 
 // Error is a playback failure worth reporting aloud.
@@ -82,7 +84,7 @@ func Resolve(ctx context.Context, tools Tools, pageURL string) (string, error) {
 	command.Stdout = &out
 	command.Stderr = &errors
 
-	if err := command.Run(); err != nil {
+	if err := children.Run(command); err != nil {
 		reason := strings.TrimSpace(errors.String())
 		if reason == "" {
 			reason = err.Error()
@@ -206,7 +208,7 @@ func (s *Stream) Format(sampleRate, channels int) error {
 		s.mu.Unlock()
 		return &Error{Reason: err.Error()}
 	}
-	if err := command.Start(); err != nil {
+	if err := children.Start(command); err != nil {
 		s.mu.Unlock()
 		return &Error{Reason: "could not start the audio decoder: " + err.Error()}
 	}

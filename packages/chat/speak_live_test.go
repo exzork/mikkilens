@@ -109,7 +109,8 @@ func TestSpeakRealChatLive(t *testing.T) {
 			// passed, so a harness counting separately went on asking for
 			// messages that were no longer there -- which is what left it
 			// announcing a skip and then reading nothing ever again.
-			message, ok := reader.next()
+			took, ok := reader.next()
+			message := took.message
 			if !ok {
 				select {
 				case <-ctx.Done():

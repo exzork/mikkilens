@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/exzork/mikkilens/packages/core/children"
 )
 
 // The offline Windows voice sits behind the online one, because a dropped
@@ -68,7 +70,7 @@ func SynthesizeSAPI(ctx context.Context, text string, ratePercent int) (Audio, e
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 
-	if err := command.Run(); err != nil {
+	if err := children.Run(command); err != nil {
 		return Audio{}, failure("the offline voice failed: %s", firstLine(stderr.String(), err.Error()))
 	}
 	data, err := os.ReadFile(wav)

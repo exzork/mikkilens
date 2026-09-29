@@ -28,6 +28,7 @@ import (
 	"github.com/exzork/mikkilens/packages/audio/feedback"
 	"github.com/exzork/mikkilens/packages/audio/tts"
 	"github.com/exzork/mikkilens/packages/controllers/obs"
+	"github.com/exzork/mikkilens/packages/core/children"
 	"github.com/exzork/mikkilens/packages/core/config"
 	"github.com/exzork/mikkilens/packages/core/i18n"
 	"github.com/exzork/mikkilens/packages/core/paths"
@@ -249,6 +250,12 @@ func commandRun(arguments []string, languageOverride string) int {
 		slog.Warn("not starting: an engine is already running", "api", api.URL())
 		return 1
 	}
+	// No other engine is running, so anything still running from our models
+	// directory was left behind by one that did not get to close it.
+	if ended := children.Sweep(paths.ModelsDir()); ended > 0 {
+		slog.Info("ended helper programs left over from an earlier run", "count", ended)
+	}
+
 	if err := api.Start(); err != nil {
 		// The API is optional; the voice is not.
 		slog.Error("could not start the settings API", "error", err)

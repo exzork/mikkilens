@@ -353,6 +353,17 @@ type Ingest struct {
 	messages []Message
 	seen     map[string]bool
 
+	// trimmed is how many messages have been let go from the front of the
+	// buffer to keep it under maxBuffer.
+	//
+	// The reader's cursor is a position in everything that has arrived, not in
+	// what happens to be held, so every index handed out or taken in is offset
+	// by this. Without it, the first trim on a long stream left the cursor
+	// pointing past the end of a buffer that never grows past maxBuffer again:
+	// chat went silent for the rest of the stream while still "being read",
+	// and only signing in again -- a fresh buffer -- brought it back.
+	trimmed int
+
 	// gifters is who gave a membership, by channel id, so a recipient message
 	// can name them.
 	gifters map[string]*gifterNote
@@ -662,8 +673,9 @@ func (i *Ingest) accept(messages []Message) {
 		i.messages = append(i.messages, message)
 		fresh = append(fresh, message)
 	}
-	if len(i.messages) > maxBuffer {
-		i.messages = i.messages[len(i.messages)-maxBuffer:]
+	if excess := len(i.messages) - maxBuffer; excess > 0 {
+		i.messages = append([]Message(nil), i.messages[excess:]...)
+		i.trimmed += excess
 	}
 	// Keep the seen set from growing without bound over a long stream.
 	if len(i.seen) > maxBuffer*2 {
@@ -753,24 +765,34 @@ func (i *Ingest) Snapshot() []Message {
 	return append([]Message(nil), i.messages...)
 }
 
-// Len is how many messages are held.
+// Len is the index one past the newest message: how many have arrived, less
+// any removed. It keeps counting after the oldest are trimmed away, so it is
+// always a valid place for the reader's cursor.
 func (i *Ingest) Len() int {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return len(i.messages)
+	return i.trimmed + len(i.messages)
 }
 
-// From returns the messages at or after one index, plus the current total.
+// Oldest is the index of the oldest message still held. Anything before it was
+// trimmed away and is not coming back.
+func (i *Ingest) Oldest() int {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.trimmed
+}
+
+// From returns the messages at or after one index, plus the current total. An
+// index that has already been trimmed away starts at the oldest still held.
 func (i *Ingest) From(index int) ([]Message, int) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if index < 0 {
-		index = 0
+	total := i.trimmed + len(i.messages)
+	local := max(0, index-i.trimmed)
+	if local >= len(i.messages) {
+		return nil, total
 	}
-	if index >= len(i.messages) {
-		return nil, len(i.messages)
-	}
-	return append([]Message(nil), i.messages[index:]...), len(i.messages)
+	return append([]Message(nil), i.messages[local:]...), total
 }
 
 // Remove drops one message by index, which is how a super chat jumps the queue
@@ -778,10 +800,22 @@ func (i *Ingest) From(index int) ([]Message, int) {
 func (i *Ingest) Remove(index int) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if index < 0 || index >= len(i.messages) {
+	local := index - i.trimmed
+	if local < 0 || local >= len(i.messages) {
 		return
 	}
-	i.messages = append(i.messages[:index], i.messages[index+1:]...)
+	i.messages = append(i.messages[:local], i.messages[local+1:]...)
+}
+
+// Insert puts a message back at one index, which is how a super chat taken out
+// of turn is given back when the reading is paused before it was heard.
+func (i *Ingest) Insert(index int, message Message) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	local := min(max(0, index-i.trimmed), len(i.messages))
+	i.messages = append(i.messages, Message{})
+	copy(i.messages[local+1:], i.messages[local:])
+	i.messages[local] = message
 }
 
 func (i *Ingest) note(reason string) {
