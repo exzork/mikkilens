@@ -302,6 +302,24 @@ func (b *Bus) SayKey(key string, priority Priority, args ...i18n.Args) {
 	})
 }
 
+// SayKeyReplacing queues a locale key in a group, first dropping anything from
+// that group still waiting or being said. It is for status that only matters
+// as of now, where an older line not yet heard is no longer true. A line that
+// replaces another skips its tone, so a status that keeps changing is not a
+// tone every time it does.
+func (b *Bus) SayKeyReplacing(group, key string, priority Priority, args ...i18n.Args) {
+	earcon := defaultEarcon(priority)
+	if b.ClearGroup(group) > 0 {
+		earcon = ""
+	}
+	b.Enqueue(Utterance{
+		Text:     b.Locale().T(key, args...),
+		Priority: priority,
+		Earcon:   earcon,
+		Group:    group,
+	})
+}
+
 // Error queues a locale key at the highest priority, so it preempts whatever
 // is being said.
 func (b *Bus) Error(key string, args ...i18n.Args) {

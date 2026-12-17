@@ -144,6 +144,10 @@ type Controller struct {
 	// collection is loading is undefined behaviour and can crash OBS, so every
 	// request is refused for the duration rather than merely discouraged.
 	reloadingSince time.Time
+
+	// busy is OBS answering requests with NotReady: connected, but loading,
+	// starting or closing.
+	busy bool
 }
 
 // New prepares a controller. Nothing connects until Start is called.
@@ -324,13 +328,27 @@ func (c *Controller) reconnectLoop(stop <-chan struct{}, done chan<- struct{}) {
 			} else {
 				delay = time.Second
 			}
-		} else if err := c.probe(); err != nil {
+		} else if err := c.probe(); err != nil && isNotReady(err) {
+			// OBS answered, so the connection is fine: it is loading a scene
+			// collection, starting up or closing, and says so with NotReady.
+			// Dropping the socket for that and dialling again got a fresh
+			// connection that was just as not-ready, every two seconds, and
+			// each round trip was "OBS disconnected" and "OBS reconnected"
+			// spoken over chat -- on 2026-12-17 for minutes on end, with the
+			// queue thirty seconds behind and chat not read at all. If OBS
+			// really is closing, the socket closes too and the next probe
+			// fails the ordinary way.
+			c.noteBusy(true, err)
+			delay = 2 * time.Second
+		} else if err != nil {
 			// A dead socket only shows up on use, so ask OBS something cheap.
+			c.noteBusy(false, nil)
 			slog.Warn("lost the OBS connection", "error", err)
 			c.Disconnect()
 			c.reportDisconnected(err.Error(), classify(err))
 			delay = time.Second
 		} else {
+			c.noteBusy(false, nil)
 			delay = 2 * time.Second
 		}
 
@@ -359,6 +377,30 @@ func (c *Controller) probe() error {
 		return err
 	}
 	return nil
+}
+
+// isNotReady reports whether OBS refused a request with status 207, which it
+// sends while it is starting, loading a scene collection or exiting. goobs
+// gives the status only as text, "request GetVersion: NotReady (207)".
+func isNotReady(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "NotReady (207)")
+}
+
+// noteBusy logs OBS becoming not-ready and ready again, once each rather than
+// on every probe.
+func (c *Controller) noteBusy(busy bool, err error) {
+	c.mu.Lock()
+	changed := c.busy != busy
+	c.busy = busy
+	c.mu.Unlock()
+	if !changed {
+		return
+	}
+	if busy {
+		slog.Info("OBS is busy and not answering requests yet; keeping the connection", "reason", err)
+	} else {
+		slog.Info("OBS is answering requests again")
+	}
 }
 
 func (c *Controller) maxReconnect() float64 {

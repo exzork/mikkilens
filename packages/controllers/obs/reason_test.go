@@ -65,3 +65,25 @@ func TestARejectedPasswordIsSaidOnceEvenBeforeAnythingConnected(t *testing.T) {
 		t.Errorf("LastReason is %q, want %q", got, ReasonAuth)
 	}
 }
+
+// NotReady is OBS answering, busy loading, starting or closing. Treating it as
+// a lost connection made the reconnect loop drop and redial every two seconds,
+// announcing each round trip over chat. The text is verbatim from her log.
+func TestNotReadyIsOBSBusyNotGone(t *testing.T) {
+	for _, testCase := range []struct {
+		text string
+		want bool
+	}{
+		{"request GetVersion: NotReady (207): OBS is not ready to perform the request.", true},
+		{"request GetVersion: NotReady (207)", true},
+		{"websocket: close 1006 (abnormal closure): unexpected EOF", false},
+		{"request GetVersion: timeout waiting for response from server", false},
+	} {
+		if got := isNotReady(errors.New(testCase.text)); got != testCase.want {
+			t.Errorf("isNotReady(%q) = %v, want %v", testCase.text, got, testCase.want)
+		}
+	}
+	if isNotReady(nil) {
+		t.Error("no error was read as NotReady")
+	}
+}

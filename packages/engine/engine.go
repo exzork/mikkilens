@@ -1738,9 +1738,9 @@ func (e *Engine) onOBSConnected() {
 
 	e.store.Update(state.Changes{"obs": state.Connected})
 	if seen {
-		e.bus.SayKey("obs.reconnected", feedback.Result)
+		e.sayOBSStatus("obs.reconnected", feedback.Result)
 	} else {
-		e.bus.SayKey("obs.connected", feedback.Result)
+		e.sayOBSStatus("obs.connected", feedback.Result)
 	}
 
 	// Syncing the initial state is best-effort: a failure here is not worth
@@ -1774,7 +1774,7 @@ func (e *Engine) onOBSDisconnected(reason, code string) {
 	// the difference between her asking somebody to look, and not knowing
 	// there is anything to look at.
 	if code == obs.ReasonAuth {
-		e.bus.SayKey("obs.password_rejected", feedback.Error)
+		e.sayOBSStatus("obs.password_rejected", feedback.Error)
 		return
 	}
 	// She closed it. It will be reconnected to whenever it opens again, and
@@ -1782,7 +1782,21 @@ func (e *Engine) onOBSDisconnected(reason, code string) {
 	if e.obsClosedOnPurpose() {
 		return
 	}
-	e.bus.SayKey("obs.disconnected", feedback.Error)
+	e.sayOBSStatus("obs.disconnected", feedback.Error)
+}
+
+// obsStatusGroup holds whichever OBS connection line is waiting to be said.
+const obsStatusGroup = "obs-status"
+
+// sayOBSStatus says what the OBS connection is doing now, replacing anything
+// it said about the connection that has not been heard yet.
+//
+// Only the latest state is news. When the connection flapped every two
+// seconds, each change was queued above chat and the queue never drained:
+// "OBS disconnected" was being heard thirty seconds after the fact, and
+// chat not at all.
+func (e *Engine) sayOBSStatus(key string, priority feedback.Priority) {
+	e.bus.SayKeyReplacing(obsStatusGroup, key, priority)
 }
 
 // onOBSEvent keeps the state in step with changes she made in OBS directly.
