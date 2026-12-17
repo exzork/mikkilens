@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { createWriteStream } from 'node:fs'
+import { createWriteStream, mkdirSync } from 'node:fs'
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -180,15 +180,17 @@ async function findBuild() {
  * these machines already has.
  */
 function unpack(archive, destination) {
+  // On Windows, the tar.exe in System32 (bsdtar, there since Windows 10 1803)
+  // reads zip. PowerShell's Expand-Archive was used before and broke on the
+  // GitHub runners in December 2026 ("Cannot find an overload for
+  // ExtractToDirectory"). The full path matters: Git Bash puts a GNU tar
+  // earlier on PATH, and GNU tar cannot read zip.
+  mkdirSync(destination, { recursive: true })
   const command =
     process.platform === 'win32'
       ? {
-          file: 'powershell',
-          args: [
-            '-NoProfile',
-            '-Command',
-            `Expand-Archive -LiteralPath '${archive}' -DestinationPath '${destination}' -Force`,
-          ],
+          file: join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe'),
+          args: ['-xf', archive, '-C', destination],
         }
       : { file: 'unzip', args: ['-o', archive, '-d', destination] }
 
